@@ -1,5 +1,7 @@
 use crate::options::{JsxRuntime, PreferredIndentation, PreferredQuote};
-use crate::{FromServices, Queryable, Rule, RuleKey, ServiceBag, registry::RuleRoot};
+use crate::{
+    AnalyzerOptions, FromServices, Queryable, Rule, RuleKey, ServiceBag, registry::RuleRoot,
+};
 use crate::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use biome_diagnostics::{Error, Result};
 use camino::Utf8Path;
@@ -8,11 +10,30 @@ use std::ops::Deref;
 type RuleQueryResult<R> = <<R as Rule>::Query as Queryable>::Output;
 type RuleServiceBag<R> = <<R as Rule>::Query as Queryable>::Services;
 
+pub(crate) struct RuleInputs<R: Rule> {
+    services: RuleServiceBag<R>,
+    options: R::Options,
+}
+
+impl<R: Rule + 'static> RuleInputs<R> {
+    pub(crate) fn new(bag: &ServiceBag, options: &AnalyzerOptions) -> Result<Self, Error> {
+        Ok(Self {
+            options: options.rule_options::<R>().unwrap_or_default(),
+            services: FromServices::from_services(&RuleKey::rule::<R>(), &R::METADATA, bag)?,
+        })
+    }
+}
+
+enum Services<'a, T> {
+    Owned(T),
+    Shared(&'a T),
+}
+
 pub struct RuleContext<'a, R: Rule> {
     query_result: &'a RuleQueryResult<R>,
     root: &'a RuleRoot<R>,
     bag: &'a ServiceBag,
-    services: RuleServiceBag<R>,
+    services: Services<'a, RuleServiceBag<R>>,
     globals: &'a [Box<str>],
     file_path: &'a Utf8Path,
     options: &'a R::Options,
@@ -50,7 +71,11 @@ where
             query_result,
             root,
             bag: services,
-            services: FromServices::from_services(&rule_key, &R::METADATA, services)?,
+            services: Services::Owned(FromServices::from_services(
+                &rule_key,
+                &R::METADATA,
+                services,
+            )?),
             globals,
             file_path,
             options,
@@ -62,6 +87,32 @@ where
             jsx_fragment_factory,
             working_directory,
         })
+    }
+
+    #[inline]
+    pub(crate) fn from_inputs(
+        query_result: &'a RuleQueryResult<R>,
+        root: &'a RuleRoot<R>,
+        bag: &'a ServiceBag,
+        inputs: &'a RuleInputs<R>,
+        options: &'a AnalyzerOptions,
+    ) -> Self {
+        Self {
+            query_result,
+            root,
+            bag,
+            services: Services::Shared(&inputs.services),
+            globals: options.globals(),
+            file_path: options.file_path.as_path(),
+            options: &inputs.options,
+            preferred_quote: options.preferred_quote(),
+            preferred_jsx_quote: options.preferred_jsx_quote(),
+            preferred_indentation: options.preferred_indentation(),
+            jsx_runtime: options.jsx_runtime(),
+            jsx_factory: options.jsx_factory(),
+            jsx_fragment_factory: options.jsx_fragment_factory(),
+            working_directory: options.working_directory.as_deref(),
+        }
     }
 
     pub fn query(&self) -> &RuleQueryResult<R> {
@@ -224,6 +275,9 @@ where
     type Target = RuleServiceBag<R>;
 
     fn deref(&self) -> &Self::Target {
-        &self.services
+        match &self.services {
+            Services::Owned(services) => services,
+            Services::Shared(services) => services,
+        }
     }
 }

@@ -27,6 +27,8 @@ impl SemanticServices {
 }
 
 impl FromServices for SemanticServices {
+    const SHARED_WITHIN_PHASE: bool = true;
+
     fn from_services(
         rule_key: &RuleKey,
         _rule_metadata: &RuleMetadata,

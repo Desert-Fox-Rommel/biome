@@ -27,6 +27,10 @@ impl ServicesDiagnostic {
 }
 
 pub trait FromServices: Sized {
+    /// Whether one rule can reuse the same value across all its queries
+    /// while the phase holds an immutable borrow of the service bag.
+    const SHARED_WITHIN_PHASE: bool = false;
+
     fn from_services(
         rule_key: &RuleKey,
         rule_metadata: &RuleMetadata,
@@ -53,6 +57,8 @@ impl ServiceBag {
 }
 
 impl FromServices for () {
+    const SHARED_WITHIN_PHASE: bool = true;
+
     fn from_services(
         _: &RuleKey,
         _: &RuleMetadata,

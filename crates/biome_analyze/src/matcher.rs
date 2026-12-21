@@ -2,13 +2,9 @@ use crate::{
     AnalyzerOptions, AnalyzerSignal, Phases, QueryMatch, Rule, RuleCategory, RuleFilter, RuleGroup,
     ServiceBag, SuppressionAction,
 };
-use biome_rowan::{Language, SyntaxKindSet, TextRange};
+use biome_rowan::{Language, SyntaxKindSet, SyntaxNode, TextRange};
 use std::fmt::Display;
-use std::{
-    any::{Any, TypeId},
-    cmp::Ordering,
-    collections::BinaryHeap,
-};
+use std::{any::Any, cmp::Ordering, collections::BinaryHeap};
 
 /// The [QueryMatcher] trait is responsible for running lint rules on
 /// [QueryMatch](crate::QueryMatch) instances emitted by the various
@@ -36,50 +32,57 @@ pub trait QueryMatcher<L: Language> {
 pub struct MatchQueryParams<'phase, 'query, L: Language> {
     pub phase: Phases,
     pub root: &'phase L::Root,
-    pub query: Query,
+    pub query: Query<'query, L>,
     pub services: &'phase ServiceBag,
     pub signal_queue: &'query mut BinaryHeap<SignalEntry<'phase, L>>,
     pub suppression_action: &'phase dyn SuppressionAction<Language = L>,
     pub options: &'phase AnalyzerOptions,
 }
 
-/// Wrapper type for a [QueryMatch]
-///
-/// This type is functionally equivalent to `Box<dyn QueryMatch + Any>`, it
-/// emulates dynamic dispatch for both traits and allows downcasting to a
-/// reference or owned type.
-pub struct Query {
-    data: Box<dyn Any>,
-    read_text_range: fn(&dyn Any) -> TextRange,
+/// A syntax query borrows the node for the duration of dispatch. Other
+/// visitors supply owned values that matchers can take by downcasting.
+pub enum Query<'query, L: Language> {
+    Syntax(&'query SyntaxNode<L>),
+    Other {
+        data: Box<dyn Any>,
+        read_text_range: fn(&dyn Any) -> TextRange,
+    },
 }
 
-impl Query {
-    /// Construct a new [Query] instance from a [QueryMatch]
+impl<L: Language> Query<'_, L> {
     pub fn new<T: QueryMatch>(data: T) -> Self {
-        Self {
+        Self::Other {
             data: Box::new(data),
             read_text_range: |query| query.downcast_ref::<T>().unwrap().text_range(),
         }
     }
+}
 
-    /// Attempt to downcast the query to an owned type.
+impl<L: Language + 'static> Query<'_, L> {
     pub fn downcast<T: QueryMatch>(self) -> Option<T> {
-        Some(*self.data.downcast::<T>().ok()?)
+        let data: Box<dyn Any> = match self {
+            Self::Syntax(node) => Box::new(node.clone()),
+            Self::Other { data, .. } => data,
+        };
+        Some(*data.downcast::<T>().ok()?)
     }
 
-    /// Attempt to downcast the query to a reference type.
+    #[inline]
     pub fn downcast_ref<T: QueryMatch>(&self) -> Option<&T> {
-        self.data.downcast_ref::<T>()
+        match self {
+            Self::Syntax(node) => (*node as &dyn Any).downcast_ref(),
+            Self::Other { data, .. } => data.downcast_ref(),
+        }
     }
 
-    /// Returns the [TypeId] of this query, equivalent to calling [Any::type_id].
-    pub(crate) fn type_id(&self) -> TypeId {
-        self.data.as_ref().type_id()
-    }
-
-    /// Returns the [TextRange] of this query, equivalent to calling [QueryMatch::text_range].
     pub(crate) fn text_range(&self) -> TextRange {
-        (self.read_text_range)(self.data.as_ref())
+        match self {
+            Self::Syntax(node) => node.text_trimmed_range(),
+            Self::Other {
+                data,
+                read_text_range,
+            } => read_text_range(data.as_ref()),
+        }
     }
 }
 
@@ -235,6 +238,7 @@ where
     F: FnMut(&MatchQueryParams<L>),
     I: QueryMatcher<L>,
 {
+    #[inline]
     fn match_query(&mut self, params: MatchQueryParams<L>) {
         (self.func)(&params);
         self.inner.match_query(params);

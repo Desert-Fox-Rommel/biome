@@ -41,6 +41,7 @@ pub use crate::categories::{
     SourceActionKind,
 };
 pub use crate::diagnostics::{AnalyzerDiagnostic, AnalyzerSuppressionDiagnostic, RuleError};
+use crate::matcher::Query;
 pub use crate::matcher::{
     InspectMatcher, MatchQueryParams, QueryMatcher, RuleKey, SignalEntry, SignalRuleKey,
 };
@@ -319,6 +320,41 @@ where
     }
 }
 
+/// Each bit is a visitor's position in the phase. Iterating from the low
+/// bit preserves the order in which visitors enqueue signals.
+#[derive(Default)]
+struct VisitorDispatch {
+    by_kind: Vec<u64>,
+    syntax: u64,
+}
+
+impl VisitorDispatch {
+    fn register<L: Language>(&mut self, index: usize, kinds: SyntaxKindSet<L>, syntax: bool) {
+        let bit = 1 << index;
+        if syntax {
+            // The inspector sees every entered node in the union, including
+            // nodes requested only by another visitor.
+            self.syntax |= bit;
+        } else {
+            for kind in kinds.iter() {
+                let index = usize::from(kind.to_raw().0);
+                if index >= self.by_kind.len() {
+                    self.by_kind.resize(index + 1, 0);
+                }
+                self.by_kind[index] |= bit;
+            }
+        }
+    }
+
+    fn mask(&self, kind: u16, enter: bool) -> u64 {
+        self.by_kind
+            .get(usize::from(kind))
+            .copied()
+            .unwrap_or_default()
+            | if enter { self.syntax } else { 0 }
+    }
+}
+
 /// Holds all the state required to run a single analysis phase to completion
 struct PhaseRunner<
     'analyzer,
@@ -445,22 +481,67 @@ where
         after_event: impl FnMut(&mut Self) -> ControlFlow<Break>,
     ) -> ControlFlow<Break> {
         let root = self.root.syntax();
-        match self.visited_kinds() {
-            None => self.visit_events(root.preorder(), after_event),
-            Some(kinds) if kinds == SyntaxKindSet::EMPTY => ControlFlow::Continue(()),
-            Some(kinds) => self.visit_events(root.preorder_of_kinds(kinds), after_event),
-        }
-    }
-
-    /// Returns the union of the kinds the visitors of this phase read, or
-    /// `None` if one of them reads every node.
-    fn visited_kinds(&self) -> Option<SyntaxKindSet<L>> {
         let query_kinds = self.query_matcher.syntax_query_kinds(self.phase);
-        self.visitors
-            .iter()
-            .try_fold(SyntaxKindSet::EMPTY, |kinds, visitor| {
-                Some(kinds.union(visitor.visited_kinds(query_kinds)?))
-            })
+        let mut kinds = SyntaxKindSet::EMPTY;
+        let mut dispatch = VisitorDispatch::default();
+        for (index, visitor) in self.visitors.iter().enumerate() {
+            let Some(set) = visitor.visited_kinds(query_kinds) else {
+                return self.visit_events(root.preorder(), after_event);
+            };
+            kinds = kinds.union(set);
+            if self.visitors.len() <= u64::BITS as usize {
+                dispatch.register(index, set, visitor.is_syntax_visitor());
+            }
+        }
+        if kinds == SyntaxKindSet::EMPTY {
+            return ControlFlow::Continue(());
+        }
+        let events = root.preorder_of_kinds(kinds);
+        if self.visitors.len() > u64::BITS as usize {
+            return self.visit_events(events, after_event);
+        }
+        let mut after_event = after_event;
+        for event in events {
+            let (node, enter) = match &event {
+                WalkEvent::Enter(node) => (node, true),
+                WalkEvent::Leave(node) => (node, false),
+            };
+            let mut mask = dispatch.mask(node.kind().to_raw().0, enter);
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                if dispatch.syntax & (1 << index) != 0 {
+                    self.query_matcher.match_query(MatchQueryParams {
+                        phase: self.phase,
+                        root: self.root,
+                        query: Query::Syntax(node),
+                        services: self.services,
+                        signal_queue: &mut self.signal_queue,
+                        suppression_action: self.suppression_action,
+                        options: self.options,
+                    });
+                } else {
+                    self.visitors[index].visit(
+                        &event,
+                        VisitorContext {
+                            phase: self.phase,
+                            root: self.root,
+                            services: self.services,
+                            range: self.range,
+                            query_matcher: self.query_matcher,
+                            signal_queue: &mut self.signal_queue,
+                            suppression_action: self.suppression_action,
+                            options: self.options,
+                        },
+                    );
+                }
+                if self.query_matcher.has_panicked() {
+                    return self.flush_matches(None);
+                }
+                mask &= mask - 1;
+            }
+            after_event(self)?;
+        }
+        ControlFlow::Continue(())
     }
 
     fn visit_events(
