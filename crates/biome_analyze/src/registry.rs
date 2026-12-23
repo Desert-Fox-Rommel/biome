@@ -130,15 +130,18 @@ impl<L: Language + Default> RuleRegistry<L> {
     }
 }
 
-/// Holds a collection of rules for each phase.
+/// Rules for one phase, indexed by the queries they accept. Both indexes
+/// store positions in `rules` in registration order.
 #[derive(Default)]
 struct PhaseRules<L: Language> {
-    /// Maps the [TypeId] of known query matches types to the corresponding list of rules
+    /// Rules that match the concrete [TypeId] of the visitor's output.
     type_rules: FxHashMap<TypeId, Vec<usize>>,
+    /// Each raw syntax kind indexes the rules that match nodes of that kind.
+    /// Kinds with no rules have an empty list or lie beyond the end of the vector.
     syntax_rules: Vec<Vec<usize>>,
     /// Union of the kinds of all the [QueryKey::Syntax] rules in this phase
     syntax_kinds: SyntaxKindSet<L>,
-    /// Holds a list of states for all the rules in this phase
+    /// Each rule owns a single executor, even when it matches several kinds.
     rules: Vec<RegistryRule<L>>,
 }
 
@@ -190,6 +193,11 @@ impl<L: Language + Default + 'static> RegistryVisitor<L> for RuleRegistryBuilder
 }
 
 impl<L: Language + Default + 'static> PhaseRules<L> {
+    /// Registers a rule under every syntax kind it matches or under its input type.
+    ///
+    /// A phase must use the same indexing scheme for all `SyntaxNode<L>`
+    /// queries because [RuleRegistry::match_query] consults only one index
+    /// per match.
     fn insert_rule(&mut self, key: QueryKey<L>, rule: RegistryRule<L>) {
         let rule_index = self.rules.len();
         match key {
@@ -259,6 +267,8 @@ impl<L: Language + 'static> QueryMatcher<L> for RuleRegistry<L> {
 
         let phase = &mut self.phase_rules[params.phase as usize];
 
+        // A visitor can emit an owned syntax node through Query::new. Both
+        // owned and borrowed nodes must reach the same rules for their kind.
         let rules = if !phase.syntax_rules.is_empty()
             && let Some(node) = params.query.downcast_ref::<SyntaxNode<L>>()
         {
@@ -400,6 +410,9 @@ impl<L: Language> RuleSuppressions<L> {
     }
 }
 
+/// Runs a concrete rule through the registry's common interface. The closure
+/// keeps the rule's suppressed nodes across matches and reuses its typed
+/// inputs when the rule's services allow sharing within a phase.
 type RuleExecutor<L> = dyn FnMut(&mut MatchQueryParams<L>) -> Result<(), Error>;
 
 impl<L: Language + Default + 'static> RegistryRule<L> {
@@ -417,6 +430,8 @@ impl<L: Language + Default + 'static> RegistryRule<L> {
                 return Ok(());
             }
 
+            // SAFETY: The rule should never get executed in the first place
+            // if the query doesn't match
             let query_result = params.query.downcast_ref().unwrap();
             let query_result = <R::Query as Queryable>::unwrap_match(params.services, query_result);
             // The analyzer consumes the registry in one run. Each executor

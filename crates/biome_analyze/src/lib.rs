@@ -320,38 +320,83 @@ where
     }
 }
 
-/// Each bit is a visitor's position in the phase. Iterating from the low
-/// bit preserves the order in which visitors enqueue signals.
-#[derive(Default)]
-struct VisitorDispatch {
+enum DispatchTarget {
+    Syntax,
+    Visitor(usize),
+}
+
+/// Selects the nodes to walk and the visitors to call for each node in a phase.
+/// The walk uses the union of the kinds requested by all visitors. In each
+/// mask, bit `i` corresponds to the visitor at position `i` in the phase.
+struct VisitorDispatch<L: Language> {
+    kinds: SyntaxKindSet<L>,
     by_kind: Vec<u64>,
     syntax: u64,
 }
 
-impl VisitorDispatch {
-    fn register<L: Language>(&mut self, index: usize, kinds: SyntaxKindSet<L>, syntax: bool) {
-        let bit = 1 << index;
-        if syntax {
-            // The inspector sees every entered node in the union, including
-            // nodes requested only by another visitor.
-            self.syntax |= bit;
-        } else {
-            for kind in kinds.iter() {
+impl<L: Language> VisitorDispatch<L> {
+    const CAPACITY: usize = u64::BITS as usize;
+
+    /// Returns `None` if a visitor requires a full tree walk. Above the mask
+    /// capacity the walk still skips kinds that no visitor needs.
+    fn new(
+        visitors: &[Box<dyn Visitor<Language = L> + '_>],
+        query_kinds: Option<SyntaxKindSet<L>>,
+    ) -> Option<Self> {
+        let mut kinds = SyntaxKindSet::EMPTY;
+        let mut by_kind = Vec::new();
+        let mut syntax = 0;
+        for (index, visitor) in visitors.iter().enumerate() {
+            let set = visitor.visited_kinds(query_kinds)?;
+            kinds = kinds.union(set);
+            if visitors.len() > Self::CAPACITY {
+                continue;
+            }
+
+            let bit = 1 << index;
+            if visitor.is_syntax_visitor() {
+                // The inspector sees every entered node in the union, including
+                // nodes requested only by another visitor.
+                syntax |= bit;
+                continue;
+            }
+            for kind in set.iter() {
                 let index = usize::from(kind.to_raw().0);
-                if index >= self.by_kind.len() {
-                    self.by_kind.resize(index + 1, 0);
+                if index >= by_kind.len() {
+                    by_kind.resize(index + 1, 0);
                 }
-                self.by_kind[index] |= bit;
+                by_kind[index] |= bit;
             }
         }
+        Some(Self {
+            kinds,
+            by_kind,
+            syntax,
+        })
     }
 
-    fn mask(&self, kind: u16, enter: bool) -> u64 {
-        self.by_kind
-            .get(usize::from(kind))
+    /// Visit low bits first to preserve the order in which visitors enqueue signals.
+    fn targets(&self, kind: L::Kind, enter: bool) -> impl Iterator<Item = DispatchTarget> {
+        let mut mask = self
+            .by_kind
+            .get(usize::from(kind.to_raw().0))
             .copied()
-            .unwrap_or_default()
-            | if enter { self.syntax } else { 0 }
+            .unwrap_or_default();
+        if enter {
+            mask |= self.syntax;
+        }
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(if self.syntax & (1 << index) != 0 {
+                DispatchTarget::Syntax
+            } else {
+                DispatchTarget::Visitor(index)
+            })
+        })
     }
 }
 
@@ -482,35 +527,39 @@ where
     ) -> ControlFlow<Break> {
         let root = self.root.syntax();
         let query_kinds = self.query_matcher.syntax_query_kinds(self.phase);
-        let mut kinds = SyntaxKindSet::EMPTY;
-        let mut dispatch = VisitorDispatch::default();
-        for (index, visitor) in self.visitors.iter().enumerate() {
-            let Some(set) = visitor.visited_kinds(query_kinds) else {
-                return self.visit_events(root.preorder(), after_event);
-            };
-            kinds = kinds.union(set);
-            if self.visitors.len() <= u64::BITS as usize {
-                dispatch.register(index, set, visitor.is_syntax_visitor());
-            }
-        }
-        if kinds == SyntaxKindSet::EMPTY {
+        let count = self.visitors.len();
+        let all = |_, _| (0..count).map(DispatchTarget::Visitor);
+        let Some(dispatch) = VisitorDispatch::new(self.visitors, query_kinds) else {
+            return self.visit_events(root.preorder(), all, after_event);
+        };
+        if dispatch.kinds == SyntaxKindSet::EMPTY {
             return ControlFlow::Continue(());
         }
-        let events = root.preorder_of_kinds(kinds);
-        if self.visitors.len() > u64::BITS as usize {
-            return self.visit_events(events, after_event);
+        let events = root.preorder_of_kinds(dispatch.kinds);
+        if count > VisitorDispatch::<L>::CAPACITY {
+            return self.visit_events(events, all, after_event);
         }
-        let mut after_event = after_event;
+        self.visit_events(
+            events,
+            |kind, enter| dispatch.targets(kind, enter),
+            after_event,
+        )
+    }
+
+    fn visit_events<I: Iterator<Item = DispatchTarget>>(
+        &mut self,
+        events: impl Iterator<Item = WalkEvent<SyntaxNode<L>>>,
+        targets: impl Fn(L::Kind, bool) -> I,
+        mut after_event: impl FnMut(&mut Self) -> ControlFlow<Break>,
+    ) -> ControlFlow<Break> {
         for event in events {
             let (node, enter) = match &event {
                 WalkEvent::Enter(node) => (node, true),
                 WalkEvent::Leave(node) => (node, false),
             };
-            let mut mask = dispatch.mask(node.kind().to_raw().0, enter);
-            while mask != 0 {
-                let index = mask.trailing_zeros() as usize;
-                if dispatch.syntax & (1 << index) != 0 {
-                    self.query_matcher.match_query(MatchQueryParams {
+            for target in targets(node.kind(), enter) {
+                match target {
+                    DispatchTarget::Syntax => self.query_matcher.match_query(MatchQueryParams {
                         phase: self.phase,
                         root: self.root,
                         query: Query::Syntax(node),
@@ -518,9 +567,8 @@ where
                         signal_queue: &mut self.signal_queue,
                         suppression_action: self.suppression_action,
                         options: self.options,
-                    });
-                } else {
-                    self.visitors[index].visit(
+                    }),
+                    DispatchTarget::Visitor(index) => self.visitors[index].visit(
                         &event,
                         VisitorContext {
                             phase: self.phase,
@@ -532,49 +580,14 @@ where
                             suppression_action: self.suppression_action,
                             options: self.options,
                         },
-                    );
+                    ),
                 }
                 if self.query_matcher.has_panicked() {
                     return self.flush_matches(None);
                 }
-                mask &= mask - 1;
             }
             after_event(self)?;
         }
-        ControlFlow::Continue(())
-    }
-
-    fn visit_events(
-        &mut self,
-        events: impl Iterator<Item = WalkEvent<SyntaxNode<L>>>,
-        mut after_event: impl FnMut(&mut Self) -> ControlFlow<Break>,
-    ) -> ControlFlow<Break> {
-        for event in events {
-            for visitor in self.visitors.iter_mut() {
-                let ctx = VisitorContext {
-                    phase: self.phase,
-                    root: self.root,
-                    services: self.services,
-                    range: self.range,
-                    query_matcher: self.query_matcher,
-                    signal_queue: &mut self.signal_queue,
-                    suppression_action: self.suppression_action,
-                    options: self.options,
-                };
-
-                visitor.visit(&event, ctx);
-                if self.query_matcher.has_panicked() {
-                    break;
-                }
-            }
-
-            if self.query_matcher.has_panicked() {
-                return self.flush_matches(None);
-            }
-
-            after_event(self)?;
-        }
-
         ControlFlow::Continue(())
     }
 

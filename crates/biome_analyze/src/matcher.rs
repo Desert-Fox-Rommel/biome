@@ -39,8 +39,11 @@ pub struct MatchQueryParams<'phase, 'query, L: Language> {
     pub options: &'phase AnalyzerOptions,
 }
 
-/// A syntax query borrows the node for the duration of dispatch. Other
-/// visitors supply owned values that matchers can take by downcasting.
+/// A [QueryMatch] that a matcher can downcast to a reference or an owned value.
+///
+/// The tree walk can lend its current node to the matcher for the duration
+/// of dispatch. For owned matches, [Any] supports downcasting and the
+/// accompanying function preserves access to [QueryMatch::text_range].
 pub enum Query<'query, L: Language> {
     Syntax(&'query SyntaxNode<L>),
     Other {
@@ -50,6 +53,8 @@ pub enum Query<'query, L: Language> {
 }
 
 impl<L: Language> Query<'_, L> {
+    /// Takes ownership of a [QueryMatch] and keeps its concrete type available
+    /// for downcasting.
     pub fn new<T: QueryMatch>(data: T) -> Self {
         Self::Other {
             data: Box::new(data),
@@ -59,6 +64,9 @@ impl<L: Language> Query<'_, L> {
 }
 
 impl<L: Language + 'static> Query<'_, L> {
+    /// Returns the owned match if its type is `T`, or `None` otherwise.
+    /// This clones a borrowed syntax node. Use [Self::downcast_ref] when
+    /// the match only needs to live for the current dispatch.
     pub fn downcast<T: QueryMatch>(self) -> Option<T> {
         let data: Box<dyn Any> = match self {
             Self::Syntax(node) => Box::new(node.clone()),
@@ -67,6 +75,8 @@ impl<L: Language + 'static> Query<'_, L> {
         Some(*data.downcast::<T>().ok()?)
     }
 
+    /// Borrows the match without cloning it, or returns `None` if its type
+    /// differs from `T`.
     #[inline]
     pub fn downcast_ref<T: QueryMatch>(&self) -> Option<&T> {
         match self {
@@ -75,6 +85,8 @@ impl<L: Language + 'static> Query<'_, L> {
         }
     }
 
+    /// Returns the range defined by [QueryMatch::text_range]. For a syntax
+    /// node this excludes leading and trailing trivia.
     pub(crate) fn text_range(&self) -> TextRange {
         match self {
             Self::Syntax(node) => node.text_trimmed_range(),

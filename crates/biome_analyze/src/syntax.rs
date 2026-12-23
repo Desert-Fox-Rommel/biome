@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn dispatch_keeps_queries_in_visitor_order() {
         use crate::{Visitor, VisitorContext};
-        use RawLanguageKind::{LITERAL_EXPRESSION, ROOT};
+        use RawLanguageKind::{EXPRESSION_LIST, LITERAL_EXPRESSION, ROOT};
         use biome_rowan::{SyntaxKindSet, WalkEvent};
         use std::cell::RefCell;
 
@@ -252,10 +252,10 @@ mod tests {
             }
         }
 
-        struct Recorder<'a>(&'a Trace);
+        struct Recorder<'a>(&'a Trace, Option<SyntaxKindSet<RawLanguage>>);
         impl QueryMatcher<RawLanguage> for Recorder<'_> {
             fn syntax_query_kinds(&self, _: Phases) -> Option<SyntaxKindSet<RawLanguage>> {
-                Some(SyntaxKindSet::of(ROOT))
+                self.1
             }
 
             fn match_query(&mut self, params: MatchQueryParams<RawLanguage>) {
@@ -278,18 +278,21 @@ mod tests {
 
         let root =
             RawLanguageRoot::unwrap_cast(RawSyntaxTreeBuilder::wrap_with_node(ROOT, |builder| {
+                builder.start_node(EXPRESSION_LIST);
                 builder.start_node(LITERAL_EXPRESSION);
                 builder.token(RawLanguageKind::NUMBER_TOKEN, "1");
                 builder.finish_node();
+                builder.finish_node();
             }));
-        for extra in [0, 60, 61] {
+        let kinds = Some(SyntaxKindSet::of(ROOT));
+        for (extra, query_kinds) in [(0, kinds), (60, kinds), (61, kinds), (0, None)] {
             let trace = Trace::default();
             let metadata = MetadataRegistry::default();
             let mut emit =
                 |_: &dyn AnalyzerSignal<RawLanguage>| -> ControlFlow<Never> { unreachable!() };
             let mut analyzer = Analyzer::new(
                 &metadata,
-                Recorder(&trace),
+                Recorder(&trace, query_kinds),
                 Box::new(TestSuppression),
                 Box::new(TestAction),
                 &mut emit,
@@ -313,19 +316,18 @@ mod tests {
                 services: ServiceBag::default(),
                 options: &AnalyzerOptions::default(),
             });
-            assert_eq!(
-                trace.into_inner(),
-                [
-                    (0, ROOT, true),
-                    (1, ROOT, true),
-                    (2, ROOT, true),
-                    (1, LITERAL_EXPRESSION, true),
-                    (3, LITERAL_EXPRESSION, true),
-                    (3, LITERAL_EXPRESSION, false),
-                    (0, ROOT, false),
-                    (2, ROOT, false)
-                ]
-            );
+            let mut expected = vec![(0, ROOT, true), (1, ROOT, true), (2, ROOT, true)];
+            if query_kinds.is_none() {
+                expected.push((1, EXPRESSION_LIST, true));
+            }
+            expected.extend([
+                (1, LITERAL_EXPRESSION, true),
+                (3, LITERAL_EXPRESSION, true),
+                (3, LITERAL_EXPRESSION, false),
+                (0, ROOT, false),
+                (2, ROOT, false),
+            ]);
+            assert_eq!(trace.into_inner(), expected);
         }
     }
 }
